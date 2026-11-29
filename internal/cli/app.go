@@ -484,7 +484,7 @@ func soapUserQuota(ctx context.Context, sc *soap.Client, accID, accName string) 
 func soapAggregateDomain(ctx context.Context, sc *soap.Client, domID, domName string) (*quota.DomainAggregateSummary, error) {
 	var domLimit *int64
 	if domID != "" {
-		if raw, err := sc.GetDomainAttr(ctx, domID, "zimbraDomainAdminMaxMailQuota"); err == nil && raw != "" {
+		if raw, err := sc.GetDomainAttr(ctx, domID, "zimbraDomainAggregateQuota"); err == nil && raw != "" {
 			if v, perr := strconv.ParseInt(raw, 10, 64); perr == nil && v > 0 {
 				domLimit = &v
 			}
@@ -687,7 +687,7 @@ func handleDomain(ctx context.Context, cfg Config, args []string, stdout, stderr
 			if dbg != nil && err != nil {
 				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
 			}
-			raw, serr := sc.GetDomainAttr(ctx, domID, "zimbraDomainAdminMaxMailQuota")
+			raw, serr := sc.GetDomainAttr(ctx, domID, "zimbraDomainAggregateQuota")
 			if serr != nil {
 				return serr
 			}
@@ -734,7 +734,7 @@ func handleDomain(ctx context.Context, cfg Config, args []string, stdout, stderr
 			if dbg != nil && err != nil {
 				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
 			}
-			err = sc.SetDomainAttr(ctx, domID, "zimbraDomainAdminMaxMailQuota", strconv.FormatInt(bytesVal, 10))
+			err = sc.SetDomainAttr(ctx, domID, "zimbraDomainAggregateQuota", strconv.FormatInt(bytesVal, 10))
 		}
 		if err != nil {
 			return err
@@ -761,7 +761,7 @@ func handleDomain(ctx context.Context, cfg Config, args []string, stdout, stderr
 			if dbg != nil && err != nil {
 				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
 			}
-			err = sc.SetDomainAttr(ctx, domID, "zimbraDomainAdminMaxMailQuota", "")
+			err = sc.SetDomainAttr(ctx, domID, "zimbraDomainAggregateQuota", "")
 		}
 		if err != nil {
 			return err

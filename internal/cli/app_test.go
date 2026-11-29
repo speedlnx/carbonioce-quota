@@ -178,7 +178,7 @@ func TestCLISoapFallbackOnRBACOr404(t *testing.T) {
 		case strings.Contains(body, "GetAllDomainsRequest"):
 			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetAllDomainsResponse xmlns="urn:zimbraAdmin"><domain id="dom-1" name="example.com"/></GetAllDomainsResponse></soap:Body></soap:Envelope>`))
 		case strings.Contains(body, "GetDomainRequest"):
-			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetDomainResponse xmlns="urn:zimbraAdmin"><domain id="dom-1" name="example.com"><a n="zimbraDomainAdminMaxMailQuota">10737418240</a></domain></GetDomainResponse></soap:Body></soap:Envelope>`))
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetDomainResponse xmlns="urn:zimbraAdmin"><domain id="dom-1" name="example.com"><a n="zimbraDomainAggregateQuota">10737418240</a></domain></GetDomainResponse></soap:Body></soap:Envelope>`))
 		case strings.Contains(body, "ModifyAccountRequest"):
 			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><ModifyAccountResponse xmlns="urn:zimbraAdmin"/></soap:Body></soap:Envelope>`))
 		default:
