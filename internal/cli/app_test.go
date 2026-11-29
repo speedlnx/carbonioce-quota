@@ -160,3 +160,67 @@ func TestCLIAutoAuthAndTokenCache(t *testing.T) {
 		t.Fatalf("expected debug log for cached token, got:\n%s", stderr.String())
 	}
 }
+
+func TestCLISoapFallbackOnRBACOr404(t *testing.T) {
+	t.Setenv("CARBONIO_CONFIG_DIR", t.TempDir())
+
+	soapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		w.Header().Set("Content-Type", "application/soap+xml")
+		switch {
+		case strings.Contains(body, "GetAllAccountsRequest"):
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetAllAccountsResponse xmlns="urn:zimbraAdmin"><account id="acc-1" name="alice@example.com"/></GetAllAccountsResponse></soap:Body></soap:Envelope>`))
+		case strings.Contains(body, "GetQuotaUsageRequest"):
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetQuotaUsageResponse xmlns="urn:zimbraAdmin" more="0" searchTotal="1"><account id="acc-1" name="alice@example.com" used="2097152" limit="10485760"/></GetQuotaUsageResponse></soap:Body></soap:Envelope>`))
+		case strings.Contains(body, "GetAccountRequest"):
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetAccountResponse xmlns="urn:zimbraAdmin"><account id="acc-1" name="alice@example.com"><a n="zimbraMailQuota">10485760</a></account></GetAccountResponse></soap:Body></soap:Envelope>`))
+		case strings.Contains(body, "GetAllDomainsRequest"):
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetAllDomainsResponse xmlns="urn:zimbraAdmin"><domain id="dom-1" name="example.com"/></GetAllDomainsResponse></soap:Body></soap:Envelope>`))
+		case strings.Contains(body, "GetDomainRequest"):
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetDomainResponse xmlns="urn:zimbraAdmin"><domain id="dom-1" name="example.com"><a n="zimbraDomainAdminMaxMailQuota">10737418240</a></domain></GetDomainResponse></soap:Body></soap:Envelope>`))
+		case strings.Contains(body, "ModifyAccountRequest"):
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><ModifyAccountResponse xmlns="urn:zimbraAdmin"/></soap:Body></soap:Envelope>`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer soapSrv.Close()
+
+	// REST server simulates Envoy returning 403 RBAC: access denied
+	restSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("RBAC: access denied"))
+	}))
+	defer restSrv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := cli.Run(context.Background(), []string{
+		"--url", restSrv.URL,
+		"--admin-url", soapSrv.URL,
+		"--token", "tok-123",
+		"--debug",
+		"user", "get", "alice@example.com",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("user get SOAP fallback failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "2.00 MiB") || !strings.Contains(stdout.String(), "10.00 MiB (ACCOUNT)") {
+		t.Fatalf("unexpected user get output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{
+		"--admin-url", soapSrv.URL,
+		"--token", "tok-123",
+		"--backend", "soap",
+		"domain", "aggregate", "example.com",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("domain aggregate SOAP failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "alice@example.com") || !strings.Contains(stdout.String(), "10.00 GiB") {
+		t.Fatalf("unexpected domain aggregate output:\n%s", stdout.String())
+	}
+}

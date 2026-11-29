@@ -28,6 +28,7 @@ type Config struct {
 	User       string
 	Password   string
 	Token      string
+	Backend    string
 	Insecure   bool
 	Debug      bool
 	NoDiscover bool
@@ -40,12 +41,17 @@ type Config struct {
 // Run executes the CLI with the given arguments and output writers.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	dbgEnv := os.Getenv("CARBONIO_DEBUG")
+	backendEnv := os.Getenv("CARBONIO_BACKEND")
+	if backendEnv == "" {
+		backendEnv = "auto"
+	}
 	cfg := Config{
 		BaseURL:  os.Getenv("CARBONIO_URL"),
 		AdminURL: os.Getenv("CARBONIO_ADMIN_URL"),
 		User:     os.Getenv("CARBONIO_USER"),
 		Password: os.Getenv("CARBONIO_PASSWORD"),
 		Token:    os.Getenv("CARBONIO_TOKEN"),
+		Backend:  backendEnv,
 		Debug:    dbgEnv == "1" || strings.EqualFold(dbgEnv, "true"),
 		Workers:  8,
 		Timeout:  30 * time.Second,
@@ -58,6 +64,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&cfg.User, "user", cfg.User, "Admin username (env: CARBONIO_USER)")
 	fs.StringVar(&cfg.Password, "password", cfg.Password, "Admin password (env: CARBONIO_PASSWORD)")
 	fs.StringVar(&cfg.Token, "token", cfg.Token, "ZM_ADMIN_AUTH_TOKEN (env: CARBONIO_TOKEN)")
+	fs.StringVar(&cfg.Backend, "backend", cfg.Backend, "Quota backend: auto, rest, or soap (env: CARBONIO_BACKEND)")
 	fs.BoolVar(&cfg.Insecure, "insecure", false, "Skip TLS certificate verification")
 	fs.BoolVar(&cfg.Debug, "debug", cfg.Debug, "Enable verbose HTTP/SOAP/discovery debug logging (env: CARBONIO_DEBUG)")
 	fs.BoolVar(&cfg.NoDiscover, "no-discover", false, "Disable automatic Storages URL/port discovery")
@@ -98,6 +105,7 @@ Global Flags:
   --user string        Admin username (or CARBONIO_USER)
   --password string    Admin password (or CARBONIO_PASSWORD)
   --token string       Existing ZM_ADMIN_AUTH_TOKEN (or CARBONIO_TOKEN)
+  --backend string     Quota backend: auto, rest, or soap (default: auto)
   --insecure           Skip TLS certificate verification
   --debug              Enable verbose HTTP/SOAP/discovery debug logging (or CARBONIO_DEBUG=1)
   --no-discover        Disable automatic Storages URL/port discovery
@@ -223,21 +231,26 @@ func ensureAuth(ctx context.Context, cfg Config, stderr io.Writer) (*soap.Client
 	}
 
 	storagesURL := cfg.BaseURL
-	if !cfg.NoDiscover {
+	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
+	if backend == "" {
+		backend = "auto"
+	}
+
+	if backend != "soap" && !cfg.NoDiscover {
 		discovered, derr := discover.StoragesURL(ctx, cfg.BaseURL, cfg.Insecure, dbg)
 		if derr == nil {
 			storagesURL = discovered
 			if dbg != nil {
 				dbg("[discover] selected storages URL: %s", storagesURL)
 			}
-		} else if storagesURL == "" {
+		} else if backend == "rest" && storagesURL == "" {
 			return nil, nil, derr
 		} else if dbg != nil {
-			dbg("[discover] probe failed (%v), falling back to --url: %s", derr, storagesURL)
+			dbg("[discover] Storages REST /health unavailable (%v); will use Admin SOAP fallback if needed", derr)
 		}
 	}
-	if storagesURL == "" {
-		return nil, nil, fmt.Errorf("--url (or CARBONIO_URL) is required when --no-discover is set")
+	if backend == "rest" && storagesURL == "" {
+		return nil, nil, fmt.Errorf("--url (or CARBONIO_URL) is required when --backend=rest and --no-discover is set")
 	}
 
 	soapClient := soap.NewClient(adminURL, cfg.Insecure, cfg.Timeout)
@@ -261,8 +274,13 @@ func ensureAuth(ctx context.Context, cfg Config, stderr io.Writer) (*soap.Client
 		soapClient.SetToken(token)
 	}
 
-	quotaClient := quota.NewClient(storagesURL, token, cfg.Insecure, cfg.Timeout)
-	quotaClient.SetDebug(dbg)
+	var quotaClient *quota.Client
+	if backend != "soap" && storagesURL != "" {
+		quotaClient = quota.NewClient(storagesURL, token, cfg.Insecure, cfg.Timeout)
+		quotaClient.SetDebug(dbg)
+	} else if dbg != nil {
+		dbg("[backend] using Admin SOAP backend (%s)", adminURL)
+	}
 	return soapClient, quotaClient, nil
 }
 
@@ -391,6 +409,138 @@ func resolveCosID(ctx context.Context, sc *soap.Client, target string) (string, 
 	return "", "", fmt.Errorf("cos %q not found", target)
 }
 
+func shouldFallbackToSOAP(cfg Config, err error) bool {
+	if err == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Backend), "rest") {
+		return false
+	}
+	if errors.Is(err, quota.ErrNotFound) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "RBAC: access denied") || strings.Contains(msg, "http 404") || strings.Contains(msg, "invalid character '<'")
+}
+
+func soapUserQuota(ctx context.Context, sc *soap.Client, accID, accName string) (*quota.AdminGetAccountFullQuotaResponse, error) {
+	domain := ""
+	if parts := strings.SplitN(accName, "@", 2); len(parts) == 2 {
+		domain = parts[1]
+	}
+	usageList, err := sc.GetQuotaUsage(ctx, domain)
+	if err != nil {
+		return nil, err
+	}
+	var used, limit int64
+	found := false
+	for _, u := range usageList {
+		if u.ID == accID || strings.EqualFold(u.Name, accName) {
+			used = u.Used
+			limit = u.Limit
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("account %q not found in GetQuotaUsageResponse", accName)
+	}
+
+	attrs, _ := sc.GetAccountAttrs(ctx, accID, "zimbraMailQuota")
+	source := "COS"
+	if raw := attrs["zimbraMailQuota"]; raw != "" {
+		source = "ACCOUNT"
+		if v, perr := strconv.ParseInt(raw, 10, 64); perr == nil {
+			limit = v
+		}
+	}
+
+	comp := quota.AdminComputedTotalLimit{
+		Type:   quota.LimitTypeUnlimited,
+		Source: source,
+	}
+	status := "UNDERQUOTA"
+	if limit > 0 {
+		v := limit
+		comp.Type = quota.LimitTypeLimited
+		comp.Value = &v
+		if used >= limit {
+			status = "OVERQUOTA"
+		}
+	}
+
+	return &quota.AdminGetAccountFullQuotaResponse{
+		Total: quota.AdminTotalQuotaSection{
+			Used:          used,
+			ComputedLimit: comp,
+			Status:        status,
+		},
+		Modules: quota.ModulesQuota{
+			Mailbox: &quota.ModuleQuota{Used: used},
+		},
+	}, nil
+}
+
+func soapAggregateDomain(ctx context.Context, sc *soap.Client, domID, domName string) (*quota.DomainAggregateSummary, error) {
+	var domLimit *int64
+	if domID != "" {
+		if raw, err := sc.GetDomainAttr(ctx, domID, "zimbraDomainAdminMaxMailQuota"); err == nil && raw != "" {
+			if v, perr := strconv.ParseInt(raw, 10, 64); perr == nil && v > 0 {
+				domLimit = &v
+			}
+		}
+	}
+
+	usageList, err := sc.GetQuotaUsage(ctx, domName)
+	if err != nil {
+		return nil, err
+	}
+
+	summary := &quota.DomainAggregateSummary{
+		DomainName:    domName,
+		DomainLimit:   domLimit,
+		TotalAccounts: len(usageList),
+		Accounts:      make([]quota.AccountAggregateRow, 0, len(usageList)),
+	}
+
+	for _, u := range usageList {
+		comp := quota.AdminComputedTotalLimit{Type: quota.LimitTypeUnlimited}
+		status := "UNDERQUOTA"
+		if u.Limit > 0 {
+			v := u.Limit
+			comp.Type = quota.LimitTypeLimited
+			comp.Value = &v
+			if u.Used >= u.Limit {
+				status = "OVERQUOTA"
+				summary.OverQuotaCount++
+			} else {
+				summary.UnderQuotaCount++
+			}
+		} else {
+			summary.UnderQuotaCount++
+		}
+
+		summary.SuccessCount++
+		summary.TotalUsed += u.Used
+		summary.MailboxUsed += u.Used
+		summary.Accounts = append(summary.Accounts, quota.AccountAggregateRow{
+			AccountID: u.ID,
+			Email:     u.Name,
+			Quota: &quota.AdminGetAccountFullQuotaResponse{
+				Total: quota.AdminTotalQuotaSection{
+					Used:          u.Used,
+					ComputedLimit: comp,
+					Status:        status,
+				},
+				Modules: quota.ModulesQuota{
+					Mailbox: &quota.ModuleQuota{Used: u.Used},
+				},
+			},
+		})
+	}
+	return summary, nil
+}
+
 func handleUser(ctx context.Context, cfg Config, args []string, stdout, stderr io.Writer) error {
 	if len(args) < 2 {
 		return fmt.Errorf("usage: user <get|set|unset> <email|id> [limit]")
@@ -399,6 +549,7 @@ func handleUser(ctx context.Context, cfg Config, args []string, stdout, stderr i
 	if err != nil {
 		return err
 	}
+	dbg := makeDebugFn(cfg, stderr)
 
 	sub, target := args[0], args[1]
 	accID, accName, err := resolveAccountID(ctx, sc, target)
@@ -408,7 +559,16 @@ func handleUser(ctx context.Context, cfg Config, args []string, stdout, stderr i
 
 	switch sub {
 	case "get":
-		res, err := qc.GetAccountQuota(ctx, accID)
+		var res *quota.AdminGetAccountFullQuotaResponse
+		if qc != nil {
+			res, err = qc.GetAccountQuota(ctx, accID)
+		}
+		if qc == nil || shouldFallbackToSOAP(cfg, err) {
+			if dbg != nil && err != nil {
+				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
+			}
+			res, err = soapUserQuota(ctx, sc, accID, accName)
+		}
 		if err != nil {
 			return err
 		}
@@ -439,7 +599,20 @@ func handleUser(ctx context.Context, cfg Config, args []string, stdout, stderr i
 		if err != nil {
 			return err
 		}
-		if err := qc.SetAccountQuota(ctx, accID, lim); err != nil {
+		if qc != nil {
+			err = qc.SetAccountQuota(ctx, accID, lim)
+		}
+		if qc == nil || shouldFallbackToSOAP(cfg, err) {
+			if dbg != nil && err != nil {
+				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
+			}
+			val := "0"
+			if lim.Type == quota.LimitTypeLimited && lim.Value != nil {
+				val = strconv.FormatInt(*lim.Value, 10)
+			}
+			err = sc.SetAccountAttr(ctx, accID, "zimbraMailQuota", val)
+		}
+		if err != nil {
 			return err
 		}
 		if cfg.JSON {
@@ -449,7 +622,16 @@ func handleUser(ctx context.Context, cfg Config, args []string, stdout, stderr i
 		return nil
 
 	case "unset":
-		if err := qc.DeleteAccountQuota(ctx, accID); err != nil {
+		if qc != nil {
+			err = qc.DeleteAccountQuota(ctx, accID)
+		}
+		if qc == nil || shouldFallbackToSOAP(cfg, err) {
+			if dbg != nil && err != nil {
+				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
+			}
+			err = sc.SetAccountAttr(ctx, accID, "zimbraMailQuota", "")
+		}
+		if err != nil {
 			return err
 		}
 		if cfg.JSON {
@@ -496,7 +678,26 @@ func handleDomain(ctx context.Context, cfg Config, args []string, stdout, stderr
 		if err != nil {
 			return err
 		}
-		res, err := qc.GetDomainConfig(ctx, domID)
+		dbg := makeDebugFn(cfg, stderr)
+		var res *quota.GetConfiguredLimitResponse
+		if qc != nil {
+			res, err = qc.GetDomainConfig(ctx, domID)
+		}
+		if qc == nil || (err != nil && !errors.Is(err, quota.ErrNotFound) && shouldFallbackToSOAP(cfg, err)) {
+			if dbg != nil && err != nil {
+				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
+			}
+			raw, serr := sc.GetDomainAttr(ctx, domID, "zimbraDomainAdminMaxMailQuota")
+			if serr != nil {
+				return serr
+			}
+			if raw == "" || raw == "0" {
+				err = quota.ErrNotFound
+			} else if v, perr := strconv.ParseInt(raw, 10, 64); perr == nil {
+				res = &quota.GetConfiguredLimitResponse{Limit: v}
+				err = nil
+			}
+		}
 		if err != nil {
 			if errors.Is(err, quota.ErrNotFound) {
 				if cfg.JSON {
@@ -525,7 +726,17 @@ func handleDomain(ctx context.Context, cfg Config, args []string, stdout, stderr
 		if err != nil {
 			return err
 		}
-		if err := qc.SetDomainConfig(ctx, domID, bytesVal); err != nil {
+		dbg := makeDebugFn(cfg, stderr)
+		if qc != nil {
+			err = qc.SetDomainConfig(ctx, domID, bytesVal)
+		}
+		if qc == nil || shouldFallbackToSOAP(cfg, err) {
+			if dbg != nil && err != nil {
+				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
+			}
+			err = sc.SetDomainAttr(ctx, domID, "zimbraDomainAdminMaxMailQuota", strconv.FormatInt(bytesVal, 10))
+		}
+		if err != nil {
 			return err
 		}
 		if cfg.JSON {
@@ -542,7 +753,17 @@ func handleDomain(ctx context.Context, cfg Config, args []string, stdout, stderr
 		if err != nil {
 			return err
 		}
-		if err := qc.DeleteDomainConfig(ctx, domID); err != nil {
+		dbg := makeDebugFn(cfg, stderr)
+		if qc != nil {
+			err = qc.DeleteDomainConfig(ctx, domID)
+		}
+		if qc == nil || shouldFallbackToSOAP(cfg, err) {
+			if dbg != nil && err != nil {
+				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
+			}
+			err = sc.SetDomainAttr(ctx, domID, "zimbraDomainAdminMaxMailQuota", "")
+		}
+		if err != nil {
 			return err
 		}
 		if cfg.JSON {
@@ -554,6 +775,9 @@ func handleDomain(ctx context.Context, cfg Config, args []string, stdout, stderr
 	case "report":
 		if len(args) < 2 {
 			return fmt.Errorf("usage: domain report <domainName>")
+		}
+		if qc == nil {
+			return fmt.Errorf("domain report requires REST Storages API; use 'domain aggregate %s' for SOAP backend", args[1])
 		}
 		raw, err := qc.GetDomainReport(ctx, args[1])
 		if err != nil {
@@ -571,23 +795,40 @@ func handleDomain(ctx context.Context, cfg Config, args []string, stdout, stderr
 			return fmt.Errorf("usage: domain aggregate <domainName>")
 		}
 		domName := args[1]
-		var domLimit *int64
-		if domID, _, err := resolveDomainID(ctx, sc, domName); err == nil {
-			if dc, err := qc.GetDomainConfig(ctx, domID); err == nil {
-				domLimit = &dc.Limit
+		dbg := makeDebugFn(cfg, stderr)
+		domID, _, _ := resolveDomainID(ctx, sc, domName)
+
+		var summary *quota.DomainAggregateSummary
+		if qc != nil {
+			var domLimit *int64
+			if domID != "" {
+				if dc, derr := qc.GetDomainConfig(ctx, domID); derr == nil {
+					domLimit = &dc.Limit
+				}
+			}
+			accounts, aerr := sc.GetAllAccounts(ctx, domName)
+			if aerr != nil {
+				return aerr
+			}
+			targets := make([]quota.AccountTarget, 0, len(accounts))
+			for _, a := range accounts {
+				targets = append(targets, quota.AccountTarget{ID: a.ID, Email: a.Name})
+			}
+			summary = qc.AggregateDomainQuota(ctx, domName, domLimit, targets, cfg.Workers)
+			if summary.SuccessCount == 0 && summary.ErrorCount > 0 && !strings.EqualFold(cfg.Backend, "rest") {
+				if dbg != nil {
+					dbg("[backend] REST aggregate returned errors (%s), falling back to Admin SOAP", summary.Accounts[0].Error)
+				}
+				summary = nil
 			}
 		}
-
-		accounts, err := sc.GetAllAccounts(ctx, domName)
-		if err != nil {
-			return err
+		if summary == nil {
+			var serr error
+			summary, serr = soapAggregateDomain(ctx, sc, domID, domName)
+			if serr != nil {
+				return serr
+			}
 		}
-		targets := make([]quota.AccountTarget, 0, len(accounts))
-		for _, a := range accounts {
-			targets = append(targets, quota.AccountTarget{ID: a.ID, Email: a.Name})
-		}
-
-		summary := qc.AggregateDomainQuota(ctx, domName, domLimit, targets, cfg.Workers)
 		if cfg.JSON {
 			return writeJSON(stdout, summary)
 		}
@@ -634,7 +875,29 @@ func handleCos(ctx context.Context, cfg Config, args []string, stdout, stderr io
 		if err != nil {
 			return err
 		}
-		res, err := qc.GetCosQuota(ctx, cosID)
+		dbg := makeDebugFn(cfg, stderr)
+		var res *quota.GetCosTotalLimitResponse
+		if qc != nil {
+			res, err = qc.GetCosQuota(ctx, cosID)
+		}
+		if qc == nil || shouldFallbackToSOAP(cfg, err) {
+			if dbg != nil && err != nil {
+				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
+			}
+			raw, serr := sc.GetCosAttr(ctx, cosID, "zimbraMailQuota")
+			if serr != nil {
+				return serr
+			}
+			comp := quota.AdminComputedTotalLimit{Type: quota.LimitTypeUnlimited, Source: "COS"}
+			if raw != "" && raw != "0" {
+				if v, perr := strconv.ParseInt(raw, 10, 64); perr == nil {
+					comp.Type = quota.LimitTypeLimited
+					comp.Value = &v
+				}
+			}
+			res = &quota.GetCosTotalLimitResponse{ComputedLimit: comp}
+			err = nil
+		}
 		if err != nil {
 			return err
 		}
@@ -656,7 +919,21 @@ func handleCos(ctx context.Context, cfg Config, args []string, stdout, stderr io
 		if err != nil {
 			return err
 		}
-		if err := qc.SetCosQuota(ctx, cosID, lim); err != nil {
+		dbg := makeDebugFn(cfg, stderr)
+		if qc != nil {
+			err = qc.SetCosQuota(ctx, cosID, lim)
+		}
+		if qc == nil || shouldFallbackToSOAP(cfg, err) {
+			if dbg != nil && err != nil {
+				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
+			}
+			val := "0"
+			if lim.Type == quota.LimitTypeLimited && lim.Value != nil {
+				val = strconv.FormatInt(*lim.Value, 10)
+			}
+			err = sc.SetCosAttr(ctx, cosID, "zimbraMailQuota", val)
+		}
+		if err != nil {
 			return err
 		}
 		if cfg.JSON {
@@ -673,7 +950,17 @@ func handleCos(ctx context.Context, cfg Config, args []string, stdout, stderr io
 		if err != nil {
 			return err
 		}
-		if err := qc.DeleteCosQuota(ctx, cosID); err != nil {
+		dbg := makeDebugFn(cfg, stderr)
+		if qc != nil {
+			err = qc.DeleteCosQuota(ctx, cosID)
+		}
+		if qc == nil || shouldFallbackToSOAP(cfg, err) {
+			if dbg != nil && err != nil {
+				dbg("[backend] REST failed (%v), falling back to Admin SOAP", err)
+			}
+			err = sc.SetCosAttr(ctx, cosID, "zimbraMailQuota", "")
+		}
+		if err != nil {
 			return err
 		}
 		if cfg.JSON {

@@ -30,6 +30,20 @@ type Cos struct {
 	Name string `json:"name"`
 }
 
+// AccountQuotaUsage represents an entry from GetQuotaUsageResponse.
+type AccountQuotaUsage struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Used  int64  `json:"used"`
+	Limit int64  `json:"limit"`
+}
+
+// NamedAttr represents a Zimbra/Carbonio <a n="...">value</a> attribute.
+type NamedAttr struct {
+	Name  string `xml:"n,attr"`
+	Value string `xml:",chardata"`
+}
+
 // Client communicates with the Carbonio Admin SOAP endpoint (usually :7071/service/admin/soap).
 type Client struct {
 	endpoint   string
@@ -108,6 +122,61 @@ type getAllCosRequest struct {
 	Xmlns   string   `xml:"xmlns,attr"`
 }
 
+type getQuotaUsageRequest struct {
+	XMLName xml.Name `xml:"GetQuotaUsageRequest"`
+	Xmlns   string   `xml:"xmlns,attr"`
+	Domain  string   `xml:"domain,attr,omitempty"`
+	Offset  int      `xml:"offset,attr,omitempty"`
+	Limit   int      `xml:"limit,attr,omitempty"`
+}
+
+type getAccountRequest struct {
+	XMLName xml.Name  `xml:"GetAccountRequest"`
+	Xmlns   string    `xml:"xmlns,attr"`
+	Attrs   string    `xml:"attrs,attr,omitempty"`
+	Account byValueEl `xml:"account"`
+}
+
+type modifyAccountRequest struct {
+	XMLName xml.Name    `xml:"ModifyAccountRequest"`
+	Xmlns   string      `xml:"xmlns,attr"`
+	ID      string      `xml:"id,attr"`
+	Attrs   []NamedAttr `xml:"a"`
+}
+
+type getDomainRequest struct {
+	XMLName xml.Name  `xml:"GetDomainRequest"`
+	Xmlns   string    `xml:"xmlns,attr"`
+	Attrs   string    `xml:"attrs,attr,omitempty"`
+	Domain  byValueEl `xml:"domain"`
+}
+
+type modifyDomainRequest struct {
+	XMLName xml.Name    `xml:"ModifyDomainRequest"`
+	Xmlns   string      `xml:"xmlns,attr"`
+	ID      string      `xml:"id,attr"`
+	Attrs   []NamedAttr `xml:"a"`
+}
+
+type getCosRequest struct {
+	XMLName xml.Name  `xml:"GetCosRequest"`
+	Xmlns   string    `xml:"xmlns,attr"`
+	Attrs   string    `xml:"attrs,attr,omitempty"`
+	Cos     byValueEl `xml:"cos"`
+}
+
+type modifyCosRequest struct {
+	XMLName xml.Name    `xml:"ModifyCosRequest"`
+	Xmlns   string      `xml:"xmlns,attr"`
+	ID      string      `xml:"id,attr"`
+	Attrs   []NamedAttr `xml:"a"`
+}
+
+type byValueEl struct {
+	By    string `xml:"by,attr"`
+	Value string `xml:",chardata"`
+}
+
 type getAllAccountsRequest struct {
 	XMLName xml.Name    `xml:"GetAllAccountsRequest"`
 	Xmlns   string      `xml:"xmlns,attr"`
@@ -150,6 +219,37 @@ type soapEnvelopeResp struct {
 				Name string `xml:"name,attr"`
 			} `xml:"cos"`
 		} `xml:"GetAllCosResponse"`
+		GetQuotaUsageResponse *struct {
+			More     int `xml:"more,attr"`
+			Total    int `xml:"searchTotal,attr"`
+			Accounts []struct {
+				ID    string `xml:"id,attr"`
+				Name  string `xml:"name,attr"`
+				Used  int64  `xml:"used,attr"`
+				Limit int64  `xml:"limit,attr"`
+			} `xml:"account"`
+		} `xml:"GetQuotaUsageResponse"`
+		GetAccountResponse *struct {
+			Account struct {
+				ID    string      `xml:"id,attr"`
+				Name  string      `xml:"name,attr"`
+				Attrs []NamedAttr `xml:"a"`
+			} `xml:"account"`
+		} `xml:"GetAccountResponse"`
+		GetDomainResponse *struct {
+			Domain struct {
+				ID    string      `xml:"id,attr"`
+				Name  string      `xml:"name,attr"`
+				Attrs []NamedAttr `xml:"a"`
+			} `xml:"domain"`
+		} `xml:"GetDomainResponse"`
+		GetCosResponse *struct {
+			Cos struct {
+				ID    string      `xml:"id,attr"`
+				Name  string      `xml:"name,attr"`
+				Attrs []NamedAttr `xml:"a"`
+			} `xml:"cos"`
+		} `xml:"GetCosResponse"`
 	} `xml:"Body"`
 }
 
@@ -314,4 +414,128 @@ func (c *Client) GetAllCos(ctx context.Context) ([]Cos, error) {
 		out = append(out, Cos{ID: cs.ID, Name: cs.Name})
 	}
 	return out, nil
+}
+
+// GetQuotaUsage returns quota usage and effective limits for all accounts in a domain (or all domains if empty).
+func (c *Client) GetQuotaUsage(ctx context.Context, domainName string) ([]AccountQuotaUsage, error) {
+	var all []AccountQuotaUsage
+	offset := 0
+	const pageSize = 500
+	for {
+		resp, err := c.do(ctx, getQuotaUsageRequest{
+			Xmlns:  "urn:zimbraAdmin",
+			Domain: domainName,
+			Offset: offset,
+			Limit:  pageSize,
+		}, true)
+		if err != nil {
+			return nil, err
+		}
+		if resp.Body.GetQuotaUsageResponse == nil {
+			break
+		}
+		for _, a := range resp.Body.GetQuotaUsageResponse.Accounts {
+			all = append(all, AccountQuotaUsage{
+				ID:    a.ID,
+				Name:  a.Name,
+				Used:  a.Used,
+				Limit: a.Limit,
+			})
+		}
+		if resp.Body.GetQuotaUsageResponse.More == 0 || len(resp.Body.GetQuotaUsageResponse.Accounts) == 0 {
+			break
+		}
+		offset += len(resp.Body.GetQuotaUsageResponse.Accounts)
+	}
+	return all, nil
+}
+
+func findAttr(attrs []NamedAttr, name string) string {
+	for _, a := range attrs {
+		if a.Name == name {
+			return strings.TrimSpace(a.Value)
+		}
+	}
+	return ""
+}
+
+// GetAccountAttrs fetches specific attributes for an account by ID.
+func (c *Client) GetAccountAttrs(ctx context.Context, accountID, attrs string) (map[string]string, error) {
+	resp, err := c.do(ctx, getAccountRequest{
+		Xmlns:   "urn:zimbraAdmin",
+		Attrs:   attrs,
+		Account: byValueEl{By: "id", Value: accountID},
+	}, true)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string)
+	if resp.Body.GetAccountResponse != nil {
+		for _, a := range resp.Body.GetAccountResponse.Account.Attrs {
+			out[a.Name] = strings.TrimSpace(a.Value)
+		}
+	}
+	return out, nil
+}
+
+// SetAccountAttr sets or clears an attribute on an account (pass "" to unset).
+func (c *Client) SetAccountAttr(ctx context.Context, accountID, attrName, value string) error {
+	_, err := c.do(ctx, modifyAccountRequest{
+		Xmlns: "urn:zimbraAdmin",
+		ID:    accountID,
+		Attrs: []NamedAttr{{Name: attrName, Value: value}},
+	}, true)
+	return err
+}
+
+// GetDomainAttr fetches an attribute on a domain by ID.
+func (c *Client) GetDomainAttr(ctx context.Context, domainID, attrName string) (string, error) {
+	resp, err := c.do(ctx, getDomainRequest{
+		Xmlns:  "urn:zimbraAdmin",
+		Attrs:  attrName,
+		Domain: byValueEl{By: "id", Value: domainID},
+	}, true)
+	if err != nil {
+		return "", err
+	}
+	if resp.Body.GetDomainResponse == nil {
+		return "", nil
+	}
+	return findAttr(resp.Body.GetDomainResponse.Domain.Attrs, attrName), nil
+}
+
+// SetDomainAttr sets or clears an attribute on a domain (pass "" to unset).
+func (c *Client) SetDomainAttr(ctx context.Context, domainID, attrName, value string) error {
+	_, err := c.do(ctx, modifyDomainRequest{
+		Xmlns: "urn:zimbraAdmin",
+		ID:    domainID,
+		Attrs: []NamedAttr{{Name: attrName, Value: value}},
+	}, true)
+	return err
+}
+
+// GetCosAttr fetches an attribute on a COS by ID.
+func (c *Client) GetCosAttr(ctx context.Context, cosID, attrName string) (string, error) {
+	resp, err := c.do(ctx, getCosRequest{
+		Xmlns: "urn:zimbraAdmin",
+		Attrs: attrName,
+		Cos:   byValueEl{By: "id", Value: cosID},
+	}, true)
+	if err != nil {
+		return "", err
+	}
+	if resp.Body.GetCosResponse == nil {
+		return "", nil
+	}
+	return findAttr(resp.Body.GetCosResponse.Cos.Attrs, attrName), nil
+}
+
+// SetCosAttr sets or clears an attribute on a COS (pass "" to unset).
+func (c *Client) SetCosAttr(ctx context.Context, cosID, attrName, value string) error {
+	_, err := c.do(ctx, modifyCosRequest{
+		Xmlns: "urn:zimbraAdmin",
+		ID:    cosID,
+		Attrs: []NamedAttr{{Name: attrName, Value: value}},
+	}, true)
+	return err
 }
