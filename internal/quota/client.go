@@ -120,6 +120,12 @@ type Client struct {
 	baseURL    string
 	token      string
 	httpClient *http.Client
+	debug      func(format string, args ...any)
+}
+
+// SetDebug configures an optional debug logger.
+func (c *Client) SetDebug(fn func(format string, args ...any)) {
+	c.debug = fn
 }
 
 // NewClient creates a new Storages Quota API client.
@@ -150,7 +156,8 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respB
 		bodyReader = bytes.NewReader(raw)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+	fullURL := c.baseURL + path
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}
@@ -162,9 +169,13 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respB
 		req.AddCookie(&http.Cookie{Name: "ZM_ADMIN_AUTH_TOKEN", Value: c.token})
 	}
 
+	if c.debug != nil {
+		c.debug("[quota] %s %s", method, fullURL)
+	}
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("request %s %s failed: %w", method, path, err)
+		return fmt.Errorf("request %s %s failed: %w", method, fullURL, err)
 	}
 	defer resp.Body.Close()
 
@@ -172,16 +183,19 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respB
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
 	}
+	if c.debug != nil {
+		c.debug("[quota] status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+	}
 
 	if resp.StatusCode == http.StatusNotFound {
-		return ErrNotFound
+		return fmt.Errorf("http 404 on %s %s: %w", method, fullURL, ErrNotFound)
 	}
 	if resp.StatusCode >= 400 {
 		msg := strings.TrimSpace(string(rawResp))
 		if msg != "" {
-			return fmt.Errorf("http %d on %s %s: %s", resp.StatusCode, method, path, msg)
+			return fmt.Errorf("http %d on %s %s: %s", resp.StatusCode, method, fullURL, msg)
 		}
-		return fmt.Errorf("http %d on %s %s", resp.StatusCode, method, path)
+		return fmt.Errorf("http %d on %s %s", resp.StatusCode, method, fullURL)
 	}
 
 	if respBody != nil && len(rawResp) > 0 {

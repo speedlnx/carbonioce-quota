@@ -15,44 +15,51 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/francesco/carbonioce-quota/internal/discover"
 	"github.com/francesco/carbonioce-quota/internal/quota"
 	"github.com/francesco/carbonioce-quota/internal/soap"
 )
 
 // Config holds global CLI options.
 type Config struct {
-	BaseURL  string
-	AdminURL string
-	User     string
-	Password string
-	Token    string
-	Insecure bool
-	JSON     bool
-	CSV      bool
-	Workers  int
-	Timeout  time.Duration
+	BaseURL    string
+	AdminURL   string
+	User       string
+	Password   string
+	Token      string
+	Insecure   bool
+	Debug      bool
+	NoDiscover bool
+	JSON       bool
+	CSV        bool
+	Workers    int
+	Timeout    time.Duration
 }
 
 // Run executes the CLI with the given arguments and output writers.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	dbgEnv := os.Getenv("CARBONIO_DEBUG")
 	cfg := Config{
 		BaseURL:  os.Getenv("CARBONIO_URL"),
 		AdminURL: os.Getenv("CARBONIO_ADMIN_URL"),
 		User:     os.Getenv("CARBONIO_USER"),
 		Password: os.Getenv("CARBONIO_PASSWORD"),
 		Token:    os.Getenv("CARBONIO_TOKEN"),
+		Debug:    dbgEnv == "1" || strings.EqualFold(dbgEnv, "true"),
 		Workers:  8,
 		Timeout:  30 * time.Second,
 	}
 
 	fs := flag.NewFlagSet("carbonio-quota", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&cfg.BaseURL, "url", cfg.BaseURL, "Carbonio Storages base URL (env: CARBONIO_URL)")
+	fs.StringVar(&cfg.BaseURL, "url", cfg.BaseURL, "Carbonio Storages base URL (env: CARBONIO_URL, auto-discovered if omitted)")
 	fs.StringVar(&cfg.AdminURL, "admin-url", cfg.AdminURL, "Carbonio Admin SOAP URL (default: https://<host>:7071/service/admin/soap)")
 	fs.StringVar(&cfg.User, "user", cfg.User, "Admin username (env: CARBONIO_USER)")
 	fs.StringVar(&cfg.Password, "password", cfg.Password, "Admin password (env: CARBONIO_PASSWORD)")
 	fs.StringVar(&cfg.Token, "token", cfg.Token, "ZM_ADMIN_AUTH_TOKEN (env: CARBONIO_TOKEN)")
 	fs.BoolVar(&cfg.Insecure, "insecure", false, "Skip TLS certificate verification")
+	fs.BoolVar(&cfg.Debug, "debug", cfg.Debug, "Enable verbose HTTP/SOAP/discovery debug logging (env: CARBONIO_DEBUG)")
+	fs.BoolVar(&cfg.NoDiscover, "no-discover", false, "Disable automatic Storages URL/port discovery")
 	fs.BoolVar(&cfg.JSON, "json", false, "Output JSON")
 	fs.BoolVar(&cfg.CSV, "csv", false, "Output CSV (domain aggregate)")
 	fs.IntVar(&cfg.Workers, "workers", cfg.Workers, "Concurrent workers for domain aggregate")
@@ -71,7 +78,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	if err := dispatch(ctx, cfg, rest, stdout); err != nil {
+	if err := dispatch(ctx, cfg, rest, stdout, stderr); err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
@@ -91,6 +98,8 @@ Global Flags:
   --password string    Admin password (or CARBONIO_PASSWORD)
   --token string       Existing ZM_ADMIN_AUTH_TOKEN (or CARBONIO_TOKEN)
   --insecure           Skip TLS certificate verification
+  --debug              Enable verbose HTTP/SOAP/discovery debug logging (or CARBONIO_DEBUG=1)
+  --no-discover        Disable automatic Storages URL/port discovery
   --json               Output JSON
   --csv                Output CSV (for 'domain aggregate')
   --workers int        Concurrent workers for 'domain aggregate' (default 8)
@@ -113,12 +122,21 @@ Commands:
 `)
 }
 
+func makeDebugFn(cfg Config, stderr io.Writer) func(string, ...any) {
+	if !cfg.Debug || stderr == nil {
+		return nil
+	}
+	return func(format string, args ...any) {
+		fmt.Fprintf(stderr, format+"\n", args...)
+	}
+}
+
 func deriveAdminURL(baseURL, adminURL string) (string, error) {
 	if adminURL != "" {
 		return adminURL, nil
 	}
 	if baseURL == "" {
-		return "", fmt.Errorf("--url or --admin-url is required")
+		return "https://127.0.0.1:7071/service/admin/soap", nil
 	}
 	u, err := url.Parse(baseURL)
 	if err != nil || u.Hostname() == "" {
@@ -127,16 +145,34 @@ func deriveAdminURL(baseURL, adminURL string) (string, error) {
 	return fmt.Sprintf("https://%s:7071/service/admin/soap", u.Hostname()), nil
 }
 
-func ensureAuth(ctx context.Context, cfg Config) (*soap.Client, *quota.Client, error) {
-	if cfg.BaseURL == "" {
-		return nil, nil, fmt.Errorf("--url (or CARBONIO_URL) is required")
-	}
+func ensureAuth(ctx context.Context, cfg Config, stderr io.Writer) (*soap.Client, *quota.Client, error) {
+	dbg := makeDebugFn(cfg, stderr)
+
 	adminURL, err := deriveAdminURL(cfg.BaseURL, cfg.AdminURL)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	storagesURL := cfg.BaseURL
+	if !cfg.NoDiscover {
+		discovered, derr := discover.StoragesURL(ctx, cfg.BaseURL, cfg.Insecure, dbg)
+		if derr == nil {
+			storagesURL = discovered
+			if dbg != nil {
+				dbg("[discover] selected storages URL: %s", storagesURL)
+			}
+		} else if storagesURL == "" {
+			return nil, nil, derr
+		} else if dbg != nil {
+			dbg("[discover] probe failed (%v), falling back to --url: %s", derr, storagesURL)
+		}
+	}
+	if storagesURL == "" {
+		return nil, nil, fmt.Errorf("--url (or CARBONIO_URL) is required when --no-discover is set")
+	}
+
 	soapClient := soap.NewClient(adminURL, cfg.Insecure, cfg.Timeout)
+	soapClient.SetDebug(dbg)
 	token := cfg.Token
 	if token == "" {
 		if cfg.User == "" || cfg.Password == "" {
@@ -150,11 +186,13 @@ func ensureAuth(ctx context.Context, cfg Config) (*soap.Client, *quota.Client, e
 		soapClient.SetToken(token)
 	}
 
-	quotaClient := quota.NewClient(cfg.BaseURL, token, cfg.Insecure, cfg.Timeout)
+	quotaClient := quota.NewClient(storagesURL, token, cfg.Insecure, cfg.Timeout)
+	quotaClient.SetDebug(dbg)
 	return soapClient, quotaClient, nil
 }
 
-func dispatch(ctx context.Context, cfg Config, args []string, stdout io.Writer) error {
+func dispatch(ctx context.Context, cfg Config, args []string, stdout, stderr io.Writer) error {
+	dbg := makeDebugFn(cfg, stderr)
 	switch args[0] {
 	case "login":
 		adminURL, err := deriveAdminURL(cfg.BaseURL, cfg.AdminURL)
@@ -165,6 +203,7 @@ func dispatch(ctx context.Context, cfg Config, args []string, stdout io.Writer) 
 			return fmt.Errorf("login requires --user and --password")
 		}
 		sc := soap.NewClient(adminURL, cfg.Insecure, cfg.Timeout)
+		sc.SetDebug(dbg)
 		tok, err := sc.Auth(ctx, cfg.User, cfg.Password)
 		if err != nil {
 			return err
@@ -176,11 +215,11 @@ func dispatch(ctx context.Context, cfg Config, args []string, stdout io.Writer) 
 		return nil
 
 	case "user":
-		return handleUser(ctx, cfg, args[1:], stdout)
+		return handleUser(ctx, cfg, args[1:], stdout, stderr)
 	case "domain":
-		return handleDomain(ctx, cfg, args[1:], stdout)
+		return handleDomain(ctx, cfg, args[1:], stdout, stderr)
 	case "cos":
-		return handleCos(ctx, cfg, args[1:], stdout)
+		return handleCos(ctx, cfg, args[1:], stdout, stderr)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -242,11 +281,11 @@ func resolveCosID(ctx context.Context, sc *soap.Client, target string) (string, 
 	return "", "", fmt.Errorf("cos %q not found", target)
 }
 
-func handleUser(ctx context.Context, cfg Config, args []string, stdout io.Writer) error {
+func handleUser(ctx context.Context, cfg Config, args []string, stdout, stderr io.Writer) error {
 	if len(args) < 2 {
 		return fmt.Errorf("usage: user <get|set|unset> <email|id> [limit]")
 	}
-	sc, qc, err := ensureAuth(ctx, cfg)
+	sc, qc, err := ensureAuth(ctx, cfg, stderr)
 	if err != nil {
 		return err
 	}
@@ -314,11 +353,11 @@ func handleUser(ctx context.Context, cfg Config, args []string, stdout io.Writer
 	}
 }
 
-func handleDomain(ctx context.Context, cfg Config, args []string, stdout io.Writer) error {
+func handleDomain(ctx context.Context, cfg Config, args []string, stdout, stderr io.Writer) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: domain <list|get|set|unset|report|aggregate> ...")
 	}
-	sc, qc, err := ensureAuth(ctx, cfg)
+	sc, qc, err := ensureAuth(ctx, cfg, stderr)
 	if err != nil {
 		return err
 	}
@@ -452,11 +491,11 @@ func handleDomain(ctx context.Context, cfg Config, args []string, stdout io.Writ
 	}
 }
 
-func handleCos(ctx context.Context, cfg Config, args []string, stdout io.Writer) error {
+func handleCos(ctx context.Context, cfg Config, args []string, stdout, stderr io.Writer) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: cos <list|get|set|unset> ...")
 	}
-	sc, qc, err := ensureAuth(ctx, cfg)
+	sc, qc, err := ensureAuth(ctx, cfg, stderr)
 	if err != nil {
 		return err
 	}

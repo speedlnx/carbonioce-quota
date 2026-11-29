@@ -35,6 +35,12 @@ type Client struct {
 	endpoint   string
 	httpClient *http.Client
 	authToken  string
+	debug      func(format string, args ...any)
+}
+
+// SetDebug configures an optional debug logger.
+func (c *Client) SetDebug(fn func(format string, args ...any)) {
+	c.debug = fn
 }
 
 // NewClient creates a new Admin SOAP client.
@@ -175,6 +181,10 @@ func (c *Client) do(ctx context.Context, payload any, withAuth bool) (*soapEnvel
 	}
 	req.Header.Set("Content-Type", "application/soap+xml; charset=utf-8")
 
+	if c.debug != nil {
+		c.debug("[soap] POST %s (auth=%v)", c.endpoint, withAuth)
+	}
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("soap request failed: %w", err)
@@ -184,6 +194,9 @@ func (c *Client) do(ctx context.Context, payload any, withAuth bool) (*soapEnvel
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read soap response: %w", err)
+	}
+	if c.debug != nil {
+		c.debug("[soap] status=%d bytes=%d", resp.StatusCode, len(body))
 	}
 
 	var parsed soapEnvelopeResp
