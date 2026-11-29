@@ -64,14 +64,21 @@ func probeHealth(ctx context.Context, client *http.Client, healthURL string) (bo
 	if err != nil {
 		return false, 0, err.Error()
 	}
+	req.Header.Set("Accept", "application/json, text/plain")
 	resp, err := client.Do(req)
 	if err != nil {
 		return false, 0, err.Error()
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	msg := strings.TrimSpace(string(raw))
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+
 	if resp.StatusCode == http.StatusOK {
+		// Reject SPA HTML catch-all pages (e.g. Carbonio Admin Panel returning index.html with 200 OK).
+		if strings.Contains(ct, "text/html") || strings.HasPrefix(msg, "<") {
+			return false, resp.StatusCode, "rejected HTML SPA fallback"
+		}
 		return true, resp.StatusCode, "ok"
 	}
 	if msg == "" {

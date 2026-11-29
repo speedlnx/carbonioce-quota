@@ -46,13 +46,19 @@ location /services/storages {
 	}
 }
 
-func TestDiscoverPrefixOnBaseURL(t *testing.T) {
+func TestDiscoverSkipsHTMLSPAFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/services/storages/health" {
+		switch r.URL.Path {
+		case "/services/storages/health":
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			return
+			_, _ = w.Write([]byte(`{"status":"UP"}`))
+		default:
+			// Simulate Carbonio Admin Panel SPA returning index.html with 200 OK
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><title>Carbonio Admin Panel</title></html>`))
 		}
-		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()
 
