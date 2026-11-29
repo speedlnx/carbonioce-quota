@@ -1,4 +1,4 @@
-carbonio-quota
-carbonio-quota-*
+/carbonio-quota
+/carbonio-quota-*
 *.csv
 .DS_Store
