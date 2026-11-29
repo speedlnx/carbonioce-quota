@@ -15,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/francesco/carbonioce-quota/internal/auth"
 	"github.com/francesco/carbonioce-quota/internal/discover"
 	"github.com/francesco/carbonioce-quota/internal/quota"
 	"github.com/francesco/carbonioce-quota/internal/soap"
@@ -105,7 +106,9 @@ Global Flags:
   --workers int        Concurrent workers for 'domain aggregate' (default 8)
 
 Commands:
-  login                               Authenticate and print ZM_ADMIN_AUTH_TOKEN
+  login                               Authenticate and cache ZM_ADMIN_AUTH_TOKEN
+  logout                              Remove cached ZM_ADMIN_AUTH_TOKEN
+  configure                           Save URL/credentials locally (~/.config/carbonio-quota/config.json)
   user get <email|id>                 Get account quota and per-module usage
   user set <email|id> <size|unlimited>  Set account quota override (e.g. 10GiB, 500MB)
   user unset <email|id>               Remove account quota override
@@ -145,8 +148,74 @@ func deriveAdminURL(baseURL, adminURL string) (string, error) {
 	return fmt.Sprintf("https://%s:7071/service/admin/soap", u.Hostname()), nil
 }
 
+func getAuthStore(dbg auth.DebugFunc) *auth.Store {
+	if custom := os.Getenv("CARBONIO_CONFIG_DIR"); custom != "" {
+		return auth.NewStore(custom)
+	}
+	s, err := auth.NewDefaultStore()
+	if err != nil {
+		if dbg != nil {
+			dbg("[auth] config store disabled: %v", err)
+		}
+		return nil
+	}
+	return s
+}
+
+func applySavedConfig(cfg Config, store *auth.Store, dbg auth.DebugFunc) Config {
+	saved := store.LoadConfig(dbg)
+	if saved == nil {
+		return cfg
+	}
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = saved.BaseURL
+	}
+	if cfg.AdminURL == "" {
+		cfg.AdminURL = saved.AdminURL
+	}
+	if cfg.User == "" {
+		cfg.User = saved.Username
+	}
+	if cfg.Password == "" {
+		cfg.Password = saved.Password
+	}
+	if !cfg.Insecure && saved.Insecure {
+		cfg.Insecure = true
+	}
+	return cfg
+}
+
+func authenticateAndCache(ctx context.Context, sc *soap.Client, store *auth.Store, adminURL, user, pass string, dbg auth.DebugFunc) (string, error) {
+	if user == "" || pass == "" {
+		var err error
+		user, pass, err = auth.PromptCredentials(user, os.Stdin, os.Stderr)
+		if err != nil {
+			return "", err
+		}
+	}
+	tok, lifetimeMs, err := sc.AuthWithLifetime(ctx, user, pass)
+	if err != nil {
+		return "", fmt.Errorf("admin login failed: %w", err)
+	}
+	exp := time.Now().Add(12 * time.Hour)
+	if lifetimeMs > 0 {
+		exp = time.Now().Add(time.Duration(lifetimeMs) * time.Millisecond)
+	}
+	if err := store.SaveToken(auth.CachedToken{
+		AdminURL:  adminURL,
+		Username:  user,
+		Token:     tok,
+		ExpiresAt: exp,
+	}, auth.DebugFunc(dbg)); err != nil && dbg != nil {
+		dbg("[auth] warning: could not cache token: %v", err)
+	}
+	return tok, nil
+}
+
 func ensureAuth(ctx context.Context, cfg Config, stderr io.Writer) (*soap.Client, *quota.Client, error) {
 	dbg := makeDebugFn(cfg, stderr)
+	store := getAuthStore(auth.DebugFunc(dbg))
+	cfg = applySavedConfig(cfg, store, auth.DebugFunc(dbg))
 
 	adminURL, err := deriveAdminURL(cfg.BaseURL, cfg.AdminURL)
 	if err != nil {
@@ -173,16 +242,22 @@ func ensureAuth(ctx context.Context, cfg Config, stderr io.Writer) (*soap.Client
 
 	soapClient := soap.NewClient(adminURL, cfg.Insecure, cfg.Timeout)
 	soapClient.SetDebug(dbg)
+
 	token := cfg.Token
 	if token == "" {
-		if cfg.User == "" || cfg.Password == "" {
-			return nil, nil, fmt.Errorf("provide --token (CARBONIO_TOKEN) or both --user and --password")
-		}
-		token, err = soapClient.Auth(ctx, cfg.User, cfg.Password)
-		if err != nil {
-			return nil, nil, fmt.Errorf("admin login failed: %w", err)
+		if cached := store.LoadToken(adminURL, auth.DebugFunc(dbg)); cached != nil {
+			token = cached.Token
+			soapClient.SetToken(token)
+		} else {
+			token, err = authenticateAndCache(ctx, soapClient, store, adminURL, cfg.User, cfg.Password, auth.DebugFunc(dbg))
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	} else {
+		if dbg != nil {
+			dbg("[auth] using explicit --token / CARBONIO_TOKEN")
+		}
 		soapClient.SetToken(token)
 	}
 
@@ -193,18 +268,18 @@ func ensureAuth(ctx context.Context, cfg Config, stderr io.Writer) (*soap.Client
 
 func dispatch(ctx context.Context, cfg Config, args []string, stdout, stderr io.Writer) error {
 	dbg := makeDebugFn(cfg, stderr)
+	store := getAuthStore(auth.DebugFunc(dbg))
+
 	switch args[0] {
 	case "login":
+		cfg = applySavedConfig(cfg, store, auth.DebugFunc(dbg))
 		adminURL, err := deriveAdminURL(cfg.BaseURL, cfg.AdminURL)
 		if err != nil {
 			return err
 		}
-		if cfg.User == "" || cfg.Password == "" {
-			return fmt.Errorf("login requires --user and --password")
-		}
 		sc := soap.NewClient(adminURL, cfg.Insecure, cfg.Timeout)
 		sc.SetDebug(dbg)
-		tok, err := sc.Auth(ctx, cfg.User, cfg.Password)
+		tok, err := authenticateAndCache(ctx, sc, store, adminURL, cfg.User, cfg.Password, auth.DebugFunc(dbg))
 		if err != nil {
 			return err
 		}
@@ -212,6 +287,41 @@ func dispatch(ctx context.Context, cfg Config, args []string, stdout, stderr io.
 			return writeJSON(stdout, map[string]string{"token": tok})
 		}
 		fmt.Fprintf(stdout, "export CARBONIO_TOKEN=%q\n", tok)
+		return nil
+
+	case "logout":
+		store.ClearToken(auth.DebugFunc(dbg))
+		fmt.Fprintln(stdout, "Cleared cached admin token.")
+		return nil
+
+	case "configure":
+		user, pass := cfg.User, cfg.Password
+		if user == "" || pass == "" {
+			var err error
+			user, pass, err = auth.PromptCredentials(user, os.Stdin, stderr)
+			if err != nil {
+				return err
+			}
+		}
+		adminURL, err := deriveAdminURL(cfg.BaseURL, cfg.AdminURL)
+		if err != nil {
+			return err
+		}
+		sc := soap.NewClient(adminURL, cfg.Insecure, cfg.Timeout)
+		sc.SetDebug(dbg)
+		if _, err := authenticateAndCache(ctx, sc, store, adminURL, user, pass, auth.DebugFunc(dbg)); err != nil {
+			return err
+		}
+		if err := store.SaveConfig(auth.SavedConfig{
+			BaseURL:  cfg.BaseURL,
+			AdminURL: adminURL,
+			Username: user,
+			Password: pass,
+			Insecure: cfg.Insecure,
+		}, auth.DebugFunc(dbg)); err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, "Saved configuration and cached admin token.")
 		return nil
 
 	case "user":

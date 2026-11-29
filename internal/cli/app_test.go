@@ -86,3 +86,77 @@ func TestCLIDomainAggregateAndUserSet(t *testing.T) {
 		t.Fatalf("unexpected user set output:\n%s", stdout.String())
 	}
 }
+
+func TestCLIAutoAuthAndTokenCache(t *testing.T) {
+	t.Setenv("CARBONIO_CONFIG_DIR", t.TempDir())
+
+	authCalls := 0
+	soapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		w.Header().Set("Content-Type", "application/soap+xml")
+		switch {
+		case strings.Contains(body, "AuthRequest"):
+			authCalls++
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><AuthResponse xmlns="urn:zimbraAdmin"><authToken>cached-tok</authToken><lifetime>3600000</lifetime></AuthResponse></soap:Body></soap:Envelope>`))
+		case strings.Contains(body, "GetAllAccountsRequest"):
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetAllAccountsResponse xmlns="urn:zimbraAdmin"><account id="acc-1" name="alice@example.com"/></GetAllAccountsResponse></soap:Body></soap:Envelope>`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer soapSrv.Close()
+
+	restSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie("ZM_ADMIN_AUTH_TOKEN")
+		if err != nil || cookie.Value != "cached-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"total": map[string]any{
+				"used": 512,
+				"computedLimit": map[string]any{
+					"type":   "LIMITED",
+					"value":  1024,
+					"source": "ACCOUNT",
+				},
+				"status": "UNDERQUOTA",
+			},
+			"modules": map[string]any{},
+		})
+	}))
+	defer restSrv.Close()
+
+	var stdout, stderr bytes.Buffer
+	// 1. Configure once with credentials
+	code := cli.Run(context.Background(), []string{
+		"--url", restSrv.URL,
+		"--admin-url", soapSrv.URL,
+		"--user", "zextras@example.com",
+		"--password", "secret",
+		"--debug",
+		"configure",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("configure failed (%d): %s", code, stderr.String())
+	}
+
+	// 2. Subsequent command runs without --token, --user, --password, or --url
+	stdout.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{
+		"--debug",
+		"user", "get", "alice@example.com",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("user get with cached token failed (%d): %s", code, stderr.String())
+	}
+	if authCalls != 1 {
+		t.Fatalf("expected 1 SOAP AuthRequest (cached on 2nd call), got %d", authCalls)
+	}
+	if !strings.Contains(stderr.String(), "[auth] loaded valid cached token") {
+		t.Fatalf("expected debug log for cached token, got:\n%s", stderr.String())
+	}
+}

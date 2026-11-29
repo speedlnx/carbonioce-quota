@@ -187,7 +187,10 @@ func (c *Client) do(ctx context.Context, payload any, withAuth bool) (*soapEnvel
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("soap request failed: %w", err)
+		if strings.Contains(err.Error(), "x509:") || strings.Contains(err.Error(), "tls:") {
+			return nil, fmt.Errorf("soap TLS error on %s: %w (try --insecure)", c.endpoint, err)
+		}
+		return nil, fmt.Errorf("soap request to %s failed: %w", c.endpoint, err)
 	}
 	defer resp.Body.Close()
 
@@ -201,13 +204,20 @@ func (c *Client) do(ctx context.Context, payload any, withAuth bool) (*soapEnvel
 
 	var parsed soapEnvelopeResp
 	if err := xml.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("unmarshal soap response (status %d): %w", resp.StatusCode, err)
+		snippet := strings.TrimSpace(string(body))
+		if len(snippet) > 200 {
+			snippet = snippet[:200] + "..."
+		}
+		return nil, fmt.Errorf("unmarshal soap response (status %d, body=%q): %w", resp.StatusCode, snippet, err)
 	}
 
 	if parsed.Body.Fault != nil {
 		msg := strings.TrimSpace(parsed.Body.Fault.Reason)
 		if msg == "" {
 			msg = strings.TrimSpace(parsed.Body.Fault.String)
+		}
+		if c.debug != nil {
+			c.debug("[soap] fault code=%q reason=%q", parsed.Body.Fault.Code, msg)
 		}
 		return nil, fmt.Errorf("soap fault (%s): %s", parsed.Body.Fault.Code, msg)
 	}
@@ -221,19 +231,31 @@ func (c *Client) do(ctx context.Context, payload any, withAuth bool) (*soapEnvel
 
 // Auth authenticates an admin user and stores the resulting ZM_ADMIN_AUTH_TOKEN.
 func (c *Client) Auth(ctx context.Context, username, password string) (string, error) {
+	tok, _, err := c.AuthWithLifetime(ctx, username, password)
+	return tok, err
+}
+
+// AuthWithLifetime authenticates an admin user and returns the token plus its lifetime in milliseconds.
+func (c *Client) AuthWithLifetime(ctx context.Context, username, password string) (string, int64, error) {
+	if c.debug != nil {
+		c.debug("[soap] authenticating admin user %q at %s", username, c.endpoint)
+	}
 	resp, err := c.do(ctx, authRequest{
 		Xmlns:    "urn:zimbraAdmin",
 		Name:     username,
 		Password: password,
 	}, false)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if resp.Body.AuthResponse == nil || resp.Body.AuthResponse.AuthToken == "" {
-		return "", fmt.Errorf("missing authToken in AuthResponse")
+		return "", 0, fmt.Errorf("missing authToken in AuthResponse")
 	}
 	c.authToken = resp.Body.AuthResponse.AuthToken
-	return c.authToken, nil
+	if c.debug != nil {
+		c.debug("[soap] AuthResponse OK (lifetimeMs=%d)", resp.Body.AuthResponse.Lifetime)
+	}
+	return c.authToken, resp.Body.AuthResponse.Lifetime, nil
 }
 
 // GetAllDomains returns all domains in Carbonio.
