@@ -1,0 +1,88 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/francesco/carbonioce-quota/internal/cli"
+)
+
+func TestCLIDomainAggregateAndUserSet(t *testing.T) {
+	soapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		w.Header().Set("Content-Type", "application/soap+xml")
+		switch {
+		case strings.Contains(body, "GetAllDomainsRequest"):
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetAllDomainsResponse xmlns="urn:zimbraAdmin"><domain id="dom-1" name="example.com"/></GetAllDomainsResponse></soap:Body></soap:Envelope>`))
+		case strings.Contains(body, "GetAllAccountsRequest"):
+			_, _ = w.Write([]byte(`<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><GetAllAccountsResponse xmlns="urn:zimbraAdmin"><account id="acc-1" name="alice@example.com"/></GetAllAccountsResponse></soap:Body></soap:Envelope>`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer soapSrv.Close()
+
+	restSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/quota/config/domains/dom-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"limit": 10737418240})
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/quota/accounts/acc-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total": map[string]any{
+					"used": 1048576,
+					"computedLimit": map[string]any{
+						"type":   "LIMITED",
+						"value":  1073741824,
+						"source": "ACCOUNT",
+					},
+					"status": "UNDERQUOTA",
+				},
+				"modules": map[string]any{
+					"mailbox": map[string]any{"used": 1048576},
+				},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/admin/quota/config/accounts/acc-1":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer restSrv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := cli.Run(context.Background(), []string{
+		"--url", restSrv.URL,
+		"--admin-url", soapSrv.URL,
+		"--token", "tok-123",
+		"domain", "aggregate", "example.com",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("domain aggregate exited %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "alice@example.com") || !strings.Contains(stdout.String(), "1.00 MiB") {
+		t.Fatalf("unexpected aggregate output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{
+		"--url", restSrv.URL,
+		"--admin-url", soapSrv.URL,
+		"--token", "tok-123",
+		"user", "set", "alice@example.com", "2GiB",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("user set exited %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Updated quota for alice@example.com") {
+		t.Fatalf("unexpected user set output:\n%s", stdout.String())
+	}
+}

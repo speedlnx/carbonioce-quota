@@ -1,0 +1,634 @@
+package cli
+
+import (
+	"context"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/francesco/carbonioce-quota/internal/quota"
+	"github.com/francesco/carbonioce-quota/internal/soap"
+)
+
+// Config holds global CLI options.
+type Config struct {
+	BaseURL  string
+	AdminURL string
+	User     string
+	Password string
+	Token    string
+	Insecure bool
+	JSON     bool
+	CSV      bool
+	Workers  int
+	Timeout  time.Duration
+}
+
+// Run executes the CLI with the given arguments and output writers.
+func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	cfg := Config{
+		BaseURL:  os.Getenv("CARBONIO_URL"),
+		AdminURL: os.Getenv("CARBONIO_ADMIN_URL"),
+		User:     os.Getenv("CARBONIO_USER"),
+		Password: os.Getenv("CARBONIO_PASSWORD"),
+		Token:    os.Getenv("CARBONIO_TOKEN"),
+		Workers:  8,
+		Timeout:  30 * time.Second,
+	}
+
+	fs := flag.NewFlagSet("carbonio-quota", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&cfg.BaseURL, "url", cfg.BaseURL, "Carbonio Storages base URL (env: CARBONIO_URL)")
+	fs.StringVar(&cfg.AdminURL, "admin-url", cfg.AdminURL, "Carbonio Admin SOAP URL (default: https://<host>:7071/service/admin/soap)")
+	fs.StringVar(&cfg.User, "user", cfg.User, "Admin username (env: CARBONIO_USER)")
+	fs.StringVar(&cfg.Password, "password", cfg.Password, "Admin password (env: CARBONIO_PASSWORD)")
+	fs.StringVar(&cfg.Token, "token", cfg.Token, "ZM_ADMIN_AUTH_TOKEN (env: CARBONIO_TOKEN)")
+	fs.BoolVar(&cfg.Insecure, "insecure", false, "Skip TLS certificate verification")
+	fs.BoolVar(&cfg.JSON, "json", false, "Output JSON")
+	fs.BoolVar(&cfg.CSV, "csv", false, "Output CSV (domain aggregate)")
+	fs.IntVar(&cfg.Workers, "workers", cfg.Workers, "Concurrent workers for domain aggregate")
+	fs.Usage = func() { printUsage(stderr) }
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	rest := fs.Args()
+	if len(rest) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+
+	if err := dispatch(ctx, cfg, rest, stdout); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprint(w, `carbonio-quota - Manage per-user, COS, and domain quotas on Carbonio CE
+
+Usage:
+  carbonio-quota [global flags] <command> <subcommand> [args...]
+
+Global Flags:
+  --url string         Carbonio Storages base URL (or CARBONIO_URL)
+  --admin-url string   Carbonio Admin SOAP URL (default: https://<host>:7071/service/admin/soap)
+  --user string        Admin username (or CARBONIO_USER)
+  --password string    Admin password (or CARBONIO_PASSWORD)
+  --token string       Existing ZM_ADMIN_AUTH_TOKEN (or CARBONIO_TOKEN)
+  --insecure           Skip TLS certificate verification
+  --json               Output JSON
+  --csv                Output CSV (for 'domain aggregate')
+  --workers int        Concurrent workers for 'domain aggregate' (default 8)
+
+Commands:
+  login                               Authenticate and print ZM_ADMIN_AUTH_TOKEN
+  user get <email|id>                 Get account quota and per-module usage
+  user set <email|id> <size|unlimited>  Set account quota override (e.g. 10GiB, 500MB)
+  user unset <email|id>               Remove account quota override
+  domain list                         List all domains
+  domain get <domain|id>              Get configured domain quota limit
+  domain set <domain|id> <size>       Set domain quota limit
+  domain unset <domain|id>            Remove domain quota limit
+  domain report <domainName>          Fetch raw /admin/quota/domain/report/{domainName}
+  domain aggregate <domainName>       Aggregate usage across all accounts in a domain
+  cos list                            List all Classes of Service
+  cos get <cos|id>                    Get COS computed quota limit
+  cos set <cos|id> <size|unlimited>   Set COS quota limit
+  cos unset <cos|id>                  Remove COS quota limit
+`)
+}
+
+func deriveAdminURL(baseURL, adminURL string) (string, error) {
+	if adminURL != "" {
+		return adminURL, nil
+	}
+	if baseURL == "" {
+		return "", fmt.Errorf("--url or --admin-url is required")
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid --url %q", baseURL)
+	}
+	return fmt.Sprintf("https://%s:7071/service/admin/soap", u.Hostname()), nil
+}
+
+func ensureAuth(ctx context.Context, cfg Config) (*soap.Client, *quota.Client, error) {
+	if cfg.BaseURL == "" {
+		return nil, nil, fmt.Errorf("--url (or CARBONIO_URL) is required")
+	}
+	adminURL, err := deriveAdminURL(cfg.BaseURL, cfg.AdminURL)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	soapClient := soap.NewClient(adminURL, cfg.Insecure, cfg.Timeout)
+	token := cfg.Token
+	if token == "" {
+		if cfg.User == "" || cfg.Password == "" {
+			return nil, nil, fmt.Errorf("provide --token (CARBONIO_TOKEN) or both --user and --password")
+		}
+		token, err = soapClient.Auth(ctx, cfg.User, cfg.Password)
+		if err != nil {
+			return nil, nil, fmt.Errorf("admin login failed: %w", err)
+		}
+	} else {
+		soapClient.SetToken(token)
+	}
+
+	quotaClient := quota.NewClient(cfg.BaseURL, token, cfg.Insecure, cfg.Timeout)
+	return soapClient, quotaClient, nil
+}
+
+func dispatch(ctx context.Context, cfg Config, args []string, stdout io.Writer) error {
+	switch args[0] {
+	case "login":
+		adminURL, err := deriveAdminURL(cfg.BaseURL, cfg.AdminURL)
+		if err != nil {
+			return err
+		}
+		if cfg.User == "" || cfg.Password == "" {
+			return fmt.Errorf("login requires --user and --password")
+		}
+		sc := soap.NewClient(adminURL, cfg.Insecure, cfg.Timeout)
+		tok, err := sc.Auth(ctx, cfg.User, cfg.Password)
+		if err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, map[string]string{"token": tok})
+		}
+		fmt.Fprintf(stdout, "export CARBONIO_TOKEN=%q\n", tok)
+		return nil
+
+	case "user":
+		return handleUser(ctx, cfg, args[1:], stdout)
+	case "domain":
+		return handleDomain(ctx, cfg, args[1:], stdout)
+	case "cos":
+		return handleCos(ctx, cfg, args[1:], stdout)
+	default:
+		return fmt.Errorf("unknown command %q", args[0])
+	}
+}
+
+func looksLikeUUID(s string) bool {
+	return len(s) == 36 && strings.Count(s, "-") == 4 && !strings.Contains(s, "@")
+}
+
+func resolveAccountID(ctx context.Context, sc *soap.Client, target string) (string, string, error) {
+	if looksLikeUUID(target) {
+		return target, target, nil
+	}
+	domain := ""
+	if parts := strings.SplitN(target, "@", 2); len(parts) == 2 {
+		domain = parts[1]
+	}
+	accounts, err := sc.GetAllAccounts(ctx, domain)
+	if err != nil {
+		return "", "", err
+	}
+	for _, a := range accounts {
+		if strings.EqualFold(a.Name, target) || a.ID == target {
+			return a.ID, a.Name, nil
+		}
+	}
+	return "", "", fmt.Errorf("account %q not found", target)
+}
+
+func resolveDomainID(ctx context.Context, sc *soap.Client, target string) (string, string, error) {
+	if looksLikeUUID(target) {
+		return target, target, nil
+	}
+	domains, err := sc.GetAllDomains(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	for _, d := range domains {
+		if strings.EqualFold(d.Name, target) || d.ID == target {
+			return d.ID, d.Name, nil
+		}
+	}
+	return "", "", fmt.Errorf("domain %q not found", target)
+}
+
+func resolveCosID(ctx context.Context, sc *soap.Client, target string) (string, string, error) {
+	if looksLikeUUID(target) {
+		return target, target, nil
+	}
+	cosList, err := sc.GetAllCos(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	for _, c := range cosList {
+		if strings.EqualFold(c.Name, target) || c.ID == target {
+			return c.ID, c.Name, nil
+		}
+	}
+	return "", "", fmt.Errorf("cos %q not found", target)
+}
+
+func handleUser(ctx context.Context, cfg Config, args []string, stdout io.Writer) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: user <get|set|unset> <email|id> [limit]")
+	}
+	sc, qc, err := ensureAuth(ctx, cfg)
+	if err != nil {
+		return err
+	}
+
+	sub, target := args[0], args[1]
+	accID, accName, err := resolveAccountID(ctx, sc, target)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "get":
+		res, err := qc.GetAccountQuota(ctx, accID)
+		if err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, res)
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintf(tw, "Account:\t%s (%s)\n", accName, accID)
+		fmt.Fprintf(tw, "Status:\t%s\n", res.Total.Status)
+		fmt.Fprintf(tw, "Total Used:\t%s (%d B)\n", quota.FormatBytes(res.Total.Used), res.Total.Used)
+		fmt.Fprintf(tw, "Computed Limit:\t%s\n", quota.FormatComputedLimit(res.Total.ComputedLimit))
+		if res.Modules.Mailbox != nil {
+			fmt.Fprintf(tw, "  Mailbox:\t%s\n", quota.FormatBytes(res.Modules.Mailbox.Used))
+		}
+		if res.Modules.Files != nil {
+			fmt.Fprintf(tw, "  Files:\t%s\n", quota.FormatBytes(res.Modules.Files.Used))
+		}
+		if res.Modules.WSC != nil {
+			fmt.Fprintf(tw, "  WSC:\t%s\n", quota.FormatBytes(res.Modules.WSC.Used))
+		}
+		return tw.Flush()
+
+	case "set":
+		if len(args) < 3 {
+			return fmt.Errorf("usage: user set <email|id> <size|unlimited>")
+		}
+		lim, err := quota.ParseLimitArg(args[2])
+		if err != nil {
+			return err
+		}
+		if err := qc.SetAccountQuota(ctx, accID, lim); err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, map[string]any{"accountId": accID, "limit": lim})
+		}
+		fmt.Fprintf(stdout, "Updated quota for %s (%s)\n", accName, accID)
+		return nil
+
+	case "unset":
+		if err := qc.DeleteAccountQuota(ctx, accID); err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, map[string]string{"accountId": accID, "status": "deleted"})
+		}
+		fmt.Fprintf(stdout, "Removed account quota override for %s (%s)\n", accName, accID)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown user subcommand %q", sub)
+	}
+}
+
+func handleDomain(ctx context.Context, cfg Config, args []string, stdout io.Writer) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: domain <list|get|set|unset|report|aggregate> ...")
+	}
+	sc, qc, err := ensureAuth(ctx, cfg)
+	if err != nil {
+		return err
+	}
+
+	switch args[0] {
+	case "list":
+		domains, err := sc.GetAllDomains(ctx)
+		if err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, domains)
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "DOMAIN\tID")
+		for _, d := range domains {
+			fmt.Fprintf(tw, "%s\t%s\n", d.Name, d.ID)
+		}
+		return tw.Flush()
+
+	case "get":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: domain get <domain|id>")
+		}
+		domID, domName, err := resolveDomainID(ctx, sc, args[1])
+		if err != nil {
+			return err
+		}
+		res, err := qc.GetDomainConfig(ctx, domID)
+		if err != nil {
+			if errors.Is(err, quota.ErrNotFound) {
+				if cfg.JSON {
+					return writeJSON(stdout, map[string]any{"domainId": domID, "configured": false})
+				}
+				fmt.Fprintf(stdout, "Domain %s (%s): no limit configured\n", domName, domID)
+				return nil
+			}
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, res)
+		}
+		fmt.Fprintf(stdout, "Domain %s (%s) limit: %s (%d B)\n", domName, domID, quota.FormatBytes(res.Limit), res.Limit)
+		return nil
+
+	case "set":
+		if len(args) < 3 {
+			return fmt.Errorf("usage: domain set <domain|id> <size>")
+		}
+		domID, domName, err := resolveDomainID(ctx, sc, args[1])
+		if err != nil {
+			return err
+		}
+		bytesVal, err := quota.ParseSize(args[2])
+		if err != nil {
+			return err
+		}
+		if err := qc.SetDomainConfig(ctx, domID, bytesVal); err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, map[string]any{"domainId": domID, "limit": bytesVal})
+		}
+		fmt.Fprintf(stdout, "Updated domain quota for %s (%s) to %s\n", domName, domID, quota.FormatBytes(bytesVal))
+		return nil
+
+	case "unset":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: domain unset <domain|id>")
+		}
+		domID, domName, err := resolveDomainID(ctx, sc, args[1])
+		if err != nil {
+			return err
+		}
+		if err := qc.DeleteDomainConfig(ctx, domID); err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, map[string]string{"domainId": domID, "status": "deleted"})
+		}
+		fmt.Fprintf(stdout, "Removed domain quota limit for %s (%s)\n", domName, domID)
+		return nil
+
+	case "report":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: domain report <domainName>")
+		}
+		raw, err := qc.GetDomainReport(ctx, args[1])
+		if err != nil {
+			return err
+		}
+		var pretty any
+		if err := json.Unmarshal(raw, &pretty); err == nil {
+			return writeJSON(stdout, pretty)
+		}
+		_, err = fmt.Fprintln(stdout, string(raw))
+		return err
+
+	case "aggregate":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: domain aggregate <domainName>")
+		}
+		domName := args[1]
+		var domLimit *int64
+		if domID, _, err := resolveDomainID(ctx, sc, domName); err == nil {
+			if dc, err := qc.GetDomainConfig(ctx, domID); err == nil {
+				domLimit = &dc.Limit
+			}
+		}
+
+		accounts, err := sc.GetAllAccounts(ctx, domName)
+		if err != nil {
+			return err
+		}
+		targets := make([]quota.AccountTarget, 0, len(accounts))
+		for _, a := range accounts {
+			targets = append(targets, quota.AccountTarget{ID: a.ID, Email: a.Name})
+		}
+
+		summary := qc.AggregateDomainQuota(ctx, domName, domLimit, targets, cfg.Workers)
+		if cfg.JSON {
+			return writeJSON(stdout, summary)
+		}
+		if cfg.CSV {
+			return writeAggregateCSV(stdout, summary)
+		}
+		return writeAggregateTable(stdout, summary)
+
+	default:
+		return fmt.Errorf("unknown domain subcommand %q", args[0])
+	}
+}
+
+func handleCos(ctx context.Context, cfg Config, args []string, stdout io.Writer) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: cos <list|get|set|unset> ...")
+	}
+	sc, qc, err := ensureAuth(ctx, cfg)
+	if err != nil {
+		return err
+	}
+
+	switch args[0] {
+	case "list":
+		cosList, err := sc.GetAllCos(ctx)
+		if err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, cosList)
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "COS\tID")
+		for _, c := range cosList {
+			fmt.Fprintf(tw, "%s\t%s\n", c.Name, c.ID)
+		}
+		return tw.Flush()
+
+	case "get":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: cos get <cos|id>")
+		}
+		cosID, cosName, err := resolveCosID(ctx, sc, args[1])
+		if err != nil {
+			return err
+		}
+		res, err := qc.GetCosQuota(ctx, cosID)
+		if err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, res)
+		}
+		fmt.Fprintf(stdout, "COS %s (%s): %s\n", cosName, cosID, quota.FormatComputedLimit(res.ComputedLimit))
+		return nil
+
+	case "set":
+		if len(args) < 3 {
+			return fmt.Errorf("usage: cos set <cos|id> <size|unlimited>")
+		}
+		cosID, cosName, err := resolveCosID(ctx, sc, args[1])
+		if err != nil {
+			return err
+		}
+		lim, err := quota.ParseLimitArg(args[2])
+		if err != nil {
+			return err
+		}
+		if err := qc.SetCosQuota(ctx, cosID, lim); err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, map[string]any{"cosId": cosID, "limit": lim})
+		}
+		fmt.Fprintf(stdout, "Updated COS quota for %s (%s)\n", cosName, cosID)
+		return nil
+
+	case "unset":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: cos unset <cos|id>")
+		}
+		cosID, cosName, err := resolveCosID(ctx, sc, args[1])
+		if err != nil {
+			return err
+		}
+		if err := qc.DeleteCosQuota(ctx, cosID); err != nil {
+			return err
+		}
+		if cfg.JSON {
+			return writeJSON(stdout, map[string]string{"cosId": cosID, "status": "deleted"})
+		}
+		fmt.Fprintf(stdout, "Removed COS quota for %s (%s)\n", cosName, cosID)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown cos subcommand %q", args[0])
+	}
+}
+
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func writeAggregateTable(w io.Writer, s *quota.DomainAggregateSummary) error {
+	fmt.Fprintf(w, "Domain: %s\n", s.DomainName)
+	if s.DomainLimit != nil {
+		fmt.Fprintf(w, "Configured Domain Limit: %s (%d B)\n", quota.FormatBytes(*s.DomainLimit), *s.DomainLimit)
+	} else {
+		fmt.Fprintln(w, "Configured Domain Limit: not set")
+	}
+	fmt.Fprintf(w, "Accounts: %d total (%d ok, %d errors) | UNDERQUOTA: %d | OVERTHRESHOLD: %d | OVERQUOTA: %d\n",
+		s.TotalAccounts, s.SuccessCount, s.ErrorCount, s.UnderQuotaCount, s.OverThreshCount, s.OverQuotaCount)
+	fmt.Fprintf(w, "Aggregated Used: %s (Mailbox: %s | Files: %s | WSC: %s)\n\n",
+		quota.FormatBytes(s.TotalUsed),
+		quota.FormatBytes(s.MailboxUsed),
+		quota.FormatBytes(s.FilesUsed),
+		quota.FormatBytes(s.WSCUsed),
+	)
+
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "EMAIL\tUSED\tLIMIT\tSTATUS\tMAILBOX\tFILES\tWSC")
+	for _, r := range s.Accounts {
+		if r.Error != "" || r.Quota == nil {
+			fmt.Fprintf(tw, "%s\tERROR\t-\t%s\t-\t-\t-\n", r.Email, r.Error)
+			continue
+		}
+		mb, fl, wsc := "-", "-", "-"
+		if r.Quota.Modules.Mailbox != nil {
+			mb = quota.FormatBytes(r.Quota.Modules.Mailbox.Used)
+		}
+		if r.Quota.Modules.Files != nil {
+			fl = quota.FormatBytes(r.Quota.Modules.Files.Used)
+		}
+		if r.Quota.Modules.WSC != nil {
+			wsc = quota.FormatBytes(r.Quota.Modules.WSC.Used)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.Email,
+			quota.FormatBytes(r.Quota.Total.Used),
+			quota.FormatComputedLimit(r.Quota.Total.ComputedLimit),
+			r.Quota.Total.Status,
+			mb, fl, wsc,
+		)
+	}
+	return tw.Flush()
+}
+
+func writeAggregateCSV(w io.Writer, s *quota.DomainAggregateSummary) error {
+	cw := csv.NewWriter(w)
+	if err := cw.Write([]string{
+		"email", "account_id", "used_bytes", "limit_type", "limit_bytes", "limit_source",
+		"status", "mailbox_bytes", "files_bytes", "wsc_bytes", "error",
+	}); err != nil {
+		return err
+	}
+	for _, r := range s.Accounts {
+		if r.Error != "" || r.Quota == nil {
+			_ = cw.Write([]string{r.Email, r.AccountID, "", "", "", "", "", "", "", "", r.Error})
+			continue
+		}
+		limVal := ""
+		if r.Quota.Total.ComputedLimit.Value != nil {
+			limVal = strconv.FormatInt(*r.Quota.Total.ComputedLimit.Value, 10)
+		}
+		var mb, fl, wsc int64
+		if r.Quota.Modules.Mailbox != nil {
+			mb = r.Quota.Modules.Mailbox.Used
+		}
+		if r.Quota.Modules.Files != nil {
+			fl = r.Quota.Modules.Files.Used
+		}
+		if r.Quota.Modules.WSC != nil {
+			wsc = r.Quota.Modules.WSC.Used
+		}
+		_ = cw.Write([]string{
+			r.Email,
+			r.AccountID,
+			strconv.FormatInt(r.Quota.Total.Used, 10),
+			string(r.Quota.Total.ComputedLimit.Type),
+			limVal,
+			r.Quota.Total.ComputedLimit.Source,
+			r.Quota.Total.Status,
+			strconv.FormatInt(mb, 10),
+			strconv.FormatInt(fl, 10),
+			strconv.FormatInt(wsc, 10),
+			"",
+		})
+	}
+	cw.Flush()
+	return cw.Error()
+}
